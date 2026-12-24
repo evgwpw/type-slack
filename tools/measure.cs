@@ -1,4 +1,5 @@
 #:property PublishAot=false
+#:package Microsoft.CodeAnalysis.CSharp@4.12.0
 // Замер люфта типов по релизам: скачивает сборки продукта с NuGet для каждой стабильной версии,
 // привязывает версию к коммиту по тегу git и пишет CSV: по строке на тип в каждой версии.
 //
@@ -7,11 +8,15 @@
 //   optional     — число ссылочных полей, объявленных как допускающие null;
 //   slack_bits   — люфт v1: для групп связанных конечных полей (записываются в одних и тех же местах)
 //                  log2(мощность группы) − log2(число наблюдаемых наборов значений при записи);
-//                  места записи — stfld в методах и вызовы сеттеров автосвойств во всех сборках продукта;
+//                  места записи — из исходников на коммите тега (синтаксис Roslyn, без компиляции):
+//                  присваивания одному получателю в одном методе (x.A = …; x.B = …), включая инициализаторы
+//                  объектов (new T { A = …, B = … }); тип получателя — по имени в new, по объемлющему типу для this,
+//                  иначе по единственному типу, у которого есть все присвоенные члены; тесты и примеры исключены;
+//                  без исходников — запасной вариант по IL опубликованных сборок (stfld и вызовы сеттеров);
 //                  неконстантное значение поля в наборе считается как все его значения (оценка сверху);
 //   size: fields, methods, il_bytes — поправки на размер.
 //
-// Запуск: dotnet run measure.cs <efcore|jellyfin> [версии через запятую | all] [out.csv]
+// Запуск: dotnet run measure.cs <efcore|jellyfin> [версии через запятую | all] [out.csv] [клон репозитория продукта]
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
@@ -24,6 +29,9 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Text;
 using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 var products = new Dictionary<string, (string[] Packages, string Repo, Version Min)>
 {
@@ -35,6 +43,7 @@ string productName = args.Length > 0 ? args[0] : "jellyfin";
 var product = products[productName];
 string versionArg = args.Length > 1 ? args[1] : "all";
 string outPath = args.Length > 2 ? args[2] : $"measure-{productName}.csv";
+string? sourceRoot = args.Length > 3 ? args[3] : null;
 
 var handler = new HttpClientHandler();
 var proxyUrl = Environment.GetEnvironmentVariable("PROXY_URL");
@@ -70,14 +79,27 @@ foreach (var version in versions)
         if (asm is not null) assemblies.Add(asm);
     }
     if (assemblies.Count == 0) { Console.WriteLine($"  {version}: нет сборок"); continue; }
-    var rows = Analyze(assemblies);
+    bool haveSource = false;
+    if (sourceRoot is not null && commit.Length > 0)
+        haveSource = Git(sourceRoot, "checkout", "-q", "-f", commit) == 0;
+    var rows = Analyze(assemblies, haveSource ? sourceRoot : null);
     foreach (var r in rows)
         csv.WriteLine(string.Join(",", productName, version, tag ?? "", commit, r.Assembly, Q(r.Type), Q(r.Namespace),
             r.Fields, r.Methods, r.IlBytes, r.FiniteFields, F(r.ShapeBits), r.Optional, r.Groups, F(r.SlackBits)));
-    Console.WriteLine($"  {version} tag={tag ?? "-"} commit={(commit.Length > 7 ? commit[..7] : "-")} типов={rows.Count} " +
+    Console.WriteLine($"  {version} src={(haveSource ? "да" : "нет")} tag={tag ?? "-"} commit={(commit.Length > 7 ? commit[..7] : "-")} типов={rows.Count} " +
         $"с люфтом={rows.Count(r => r.SlackBits > 0)} топ: {string.Join("; ", rows.OrderByDescending(r => r.SlackBits).Take(3).Select(r => $"{r.Type.Split('.').Last()} {r.SlackBits:F1}"))}");
 }
 Console.WriteLine($"готово: {outPath}");
+
+static int Git(string dir, params string[] args)
+{
+    var psi = new ProcessStartInfo("git") { UseShellExecute = false };
+    psi.ArgumentList.Add("-C"); psi.ArgumentList.Add(dir);
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    using var p = Process.Start(psi)!;
+    p.WaitForExit();
+    return p.ExitCode;
+}
 
 static string F(double x) => x.ToString("F3", CultureInfo.InvariantCulture);
 static string Q(string s) => "\"" + s.Replace("\"", "\"\"") + "\"";
@@ -122,7 +144,7 @@ static async Task<Asm?> LoadAssembly(HttpClient http, string spec, string versio
     return new Asm(dllName, pe, pe.GetMetadataReader());
 }
 
-static List<Row> Analyze(List<Asm> assemblies)
+static List<Row> Analyze(List<Asm> assemblies, string? sourceRoot)
 {
     // 1. Конечные поля всех типов всех сборок
     var enums = new Dictionary<string, int>();
@@ -149,18 +171,21 @@ static List<Row> Analyze(List<Asm> assemblies)
                 ti.FieldCount++;
                 var ftype = fd.DecodeSignature(provider, null);
                 var fname = a.Md.GetString(fd.Name);
+                ti.Members.Add(SourceSites.MemberName(fname));
                 int factor = Meta.Factor(ftype, enums);
                 bool isValue = provider.ValueTypes.Contains(ftype) || Meta.IsPrimitiveValue(ftype) || enums.ContainsKey(ftype) || ftype.StartsWith("System.Nullable`1") || ftype.StartsWith("!");
                 if (factor > 1)
                 {
                     var fi = new FieldInfo(ti, fname, factor);
                     ti.Finite.Add(fi);
+                    ti.FiniteByMember[SourceSites.MemberName(fname)] = fi;
                     fieldsByKey[name + "::" + fname] = fi;
                     if (fname.StartsWith('<') && fname.EndsWith(">k__BackingField"))
                         backingBySetter[name + "::set_" + fname[1..fname.IndexOf('>')]] = fi;
                 }
                 else if (!isValue && (Meta.FirstByte(a.Md, fd.GetCustomAttributes(), "NullableAttribute") ?? context) == 2) ti.Optional++;
             }
+            foreach (var ph in td.GetProperties()) ti.Members.Add(a.Md.GetString(a.Md.GetPropertyDefinition(ph).Name));
             foreach (var mh in td.GetMethods())
             {
                 ti.MethodCount++;
@@ -171,8 +196,11 @@ static List<Row> Analyze(List<Asm> assemblies)
         }
     }
 
-    // 2. Места записи: в каждом методе каждой сборки — какие конечные поля пишутся и чем
-    var sites = new List<Dictionary<FieldInfo, string>>();
+    // 2. Места записи: из исходников, если есть; иначе по IL
+    var sites = sourceRoot is not null
+        ? SourceSites.Collect(sourceRoot, types, enums.Keys.Select(k => k.Split('.', '+').Last()).ToHashSet())
+        : new List<Dictionary<FieldInfo, string>>();
+    if (sourceRoot is null)
     foreach (var a in assemblies)
         foreach (var mh in a.Md.MethodDefinitions)
         {
@@ -296,11 +324,131 @@ sealed class TypeInfo(Asm asm, TypeDefinitionHandle handle, string name, string 
 {
     public Asm Asm = asm; public TypeDefinitionHandle Handle = handle; public string Name = name; public string Namespace = ns;
     public List<FieldInfo> Finite = new();
+    public Dictionary<string, FieldInfo> FiniteByMember = new();
+    public HashSet<string> Members = new();
+    public string ShortName => Name.Split('.', '+').Last().Split('`')[0];
     public int FieldCount, MethodCount, IlBytes, Optional;
 }
 sealed class FieldInfo(TypeInfo owner, string name, int factor)
 {
     public TypeInfo Owner = owner; public string Name = name; public int Factor = factor;
+}
+
+static class SourceSites
+{
+    // <X>k__BackingField -> X; обычное поле — как есть
+    public static string MemberName(string field) =>
+        field.StartsWith('<') && field.EndsWith(">k__BackingField") ? field[1..field.IndexOf('>')] : field;
+
+    static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase)
+        { "test", "tests", "benchmark", "benchmarks", "samples", "sample", "eng", "bin", "obj", ".git", "artifacts" };
+
+    public static List<Dictionary<FieldInfo, string>> Collect(string root, List<TypeInfo> types, HashSet<string> enumShortNames)
+    {
+        var byShort = types.GroupBy(t => t.ShortName).ToDictionary(g => g.Key, g => g.ToList());
+        var byMember = new Dictionary<string, List<TypeInfo>>();
+        foreach (var t in types) foreach (var m in t.Members) { if (!byMember.TryGetValue(m, out var l)) byMember[m] = l = new(); l.Add(t); }
+
+        var sites = new List<Dictionary<FieldInfo, string>>();
+        foreach (var file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(root, file);
+            if (rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                   .Any(seg => Excluded.Contains(seg) || seg.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))) continue;
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file));
+            var groups = new Dictionary<(SyntaxNode Owner, string Receiver), (string? Hint, Dictionary<string, string> Writes)>();
+            foreach (var asg in tree.GetRoot().DescendantNodes().OfType<AssignmentExpressionSyntax>())
+            {
+                if (!asg.IsKind(SyntaxKind.SimpleAssignmentExpression)) continue;
+                SyntaxNode? owner = asg.Ancestors().FirstOrDefault(n => n is BaseMethodDeclarationSyntax or AccessorDeclarationSyntax
+                    or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax);
+                string? receiver = null, hint = null, member = null;
+                if (asg.Parent is InitializerExpressionSyntax init && init.IsKind(SyntaxKind.ObjectInitializerExpression) && asg.Left is IdentifierNameSyntax iname)
+                {
+                    receiver = "new@" + init.SpanStart;
+                    member = iname.Identifier.Text;
+                    if (init.Parent is ObjectCreationExpressionSyntax oc) hint = ShortTypeName(oc.Type);
+                    owner ??= init.Parent;
+                }
+                else if (asg.Left is IdentifierNameSyntax id) { receiver = "this"; member = id.Identifier.Text; hint = Enclosing(asg); }
+                else if (asg.Left is MemberAccessExpressionSyntax ma)
+                {
+                    member = ma.Name.Identifier.Text;
+                    if (ma.Expression is ThisExpressionSyntax) { receiver = "this"; hint = Enclosing(asg); }
+                    else receiver = ma.Expression.ToString();
+                }
+                if (owner is null || receiver is null || member is null) continue;
+                var key = (owner, receiver);
+                if (!groups.TryGetValue(key, out var g)) groups[key] = g = (hint, new Dictionary<string, string>());
+                g.Writes[member] = Classify(asg.Right, enumShortNames);
+            }
+            foreach (var entry in groups.Values)
+            {
+                var type = Resolve(entry.Hint, entry.Writes.Keys, byShort, byMember);
+                if (type is null) continue;
+                var site = new Dictionary<FieldInfo, string>();
+                foreach (var (m, v) in entry.Writes)
+                    if (type.FiniteByMember.TryGetValue(m, out var f)) site[f] = v;
+                if (site.Count > 0) sites.Add(site);
+            }
+        }
+        return sites;
+    }
+
+    static TypeInfo? Resolve(string? hint, IEnumerable<string> members, Dictionary<string, List<TypeInfo>> byShort, Dictionary<string, List<TypeInfo>> byMember)
+    {
+        var ms = members.ToList();
+        IEnumerable<TypeInfo>? candidates = null;
+        if (hint is not null)
+        {
+            if (!byShort.TryGetValue(hint, out var named)) return null;
+            candidates = named;
+        }
+        else
+            foreach (var m in ms)
+            {
+                if (!byMember.TryGetValue(m, out var withMember)) return null;
+                candidates = candidates is null ? withMember : candidates.Intersect(withMember);
+            }
+        if (candidates is null) return null;
+        var list = candidates.Where(t => ms.All(t.Members.Contains) && ms.Any(t.FiniteByMember.ContainsKey)).Distinct().ToList();
+        return list.Count == 1 ? list[0] : null;   // неоднозначность — пропускаем
+    }
+
+    static string? Enclosing(SyntaxNode n) => n.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault()?.Identifier.Text;
+
+    static string ShortTypeName(TypeSyntax t) => t switch
+    {
+        QualifiedNameSyntax q => ShortTypeName(q.Right),
+        GenericNameSyntax g => g.Identifier.Text,
+        IdentifierNameSyntax i => i.Identifier.Text,
+        AliasQualifiedNameSyntax a => ShortTypeName(a.Name),
+        _ => t.ToString()
+    };
+
+    // Константа: true/false/null/число/default/член известного enum; иначе «*»
+    static string Classify(ExpressionSyntax e, HashSet<string> enumShortNames)
+    {
+        if (e is ParenthesizedExpressionSyntax p) e = p.Expression;
+        switch (e)
+        {
+            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.TrueLiteralExpression): return "true";
+            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.FalseLiteralExpression): return "false";
+            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.NullLiteralExpression): return "null";
+            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.DefaultLiteralExpression): return "default";
+            case LiteralExpressionSyntax lit when lit.IsKind(SyntaxKind.NumericLiteralExpression): return lit.Token.ValueText;
+            case DefaultExpressionSyntax: return "default";
+            case MemberAccessExpressionSyntax ma:
+                var left = ma.Expression switch
+                {
+                    IdentifierNameSyntax i => i.Identifier.Text,
+                    MemberAccessExpressionSyntax m2 => m2.Name.Identifier.Text,
+                    _ => null
+                };
+                return left is not null && enumShortNames.Contains(left) ? left + "." + ma.Name.Identifier.Text : "*";
+            default: return "*";
+        }
+    }
 }
 
 static class IL

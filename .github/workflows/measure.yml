@@ -1,0 +1,42 @@
+name: measure
+
+on:
+  workflow_dispatch:
+    inputs:
+      efcore_versions:
+        description: 'EF Core versions (comma separated or all)'
+        default: '6.0.36,9.0.0'
+      jellyfin_versions:
+        description: 'Jellyfin versions (comma separated or all)'
+        default: '10.8.13,10.10.3'
+  push:
+    paths: [ 'tools/measure.cs', '.github/workflows/measure.yml' ]
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - product: efcore
+            repo: https://github.com/dotnet/efcore
+          - product: jellyfin
+            repo: https://github.com/jellyfin/jellyfin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Clone product
+        run: git clone --quiet --no-checkout ${{ matrix.repo }} "$RUNNER_TEMP/src"
+      - name: Measure
+        working-directory: tools
+        env:
+          VERSIONS: ${{ matrix.product == 'efcore' && (inputs.efcore_versions || '6.0.36,9.0.0') || (inputs.jellyfin_versions || '10.8.13,10.10.3') }}
+        run: dotnet run measure.cs ${{ matrix.product }} "$VERSIONS" "$GITHUB_WORKSPACE/measure-${{ matrix.product }}.csv" "$RUNNER_TEMP/src" 2>&1 | tee "$GITHUB_WORKSPACE/measure-${{ matrix.product }}.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: measure-${{ matrix.product }}
+          path: measure-${{ matrix.product }}.*

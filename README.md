@@ -55,4 +55,4 @@ dotnet run tools/probe.cs Microsoft.EntityFrameworkCore 6.0.36 9.0.0
 dotnet run tools/probe.cs Jellyfin.Data 10.8.13 10.10.3
 ```
 
-Нужен .NET 10 SDK. За прокси с Windows-авторизацией задайте его адрес в переменной `PROXY_URL`; в GitHub Actions соединение прямое. `tools/nuget.config` очищает источники пакетов: зонду пакеты не нужны.
+Нужен .NET 10 SDK. За прокси с Windows-авторизацией задайте его адрес в переменной `PROXY_URL`. Замеры: `dotnet run tools/measure.cs <efcore|jellyfin> <версии|all> <out.csv> <клон репозитория продукта>`; основной путь — workflow `measure` в GitHub Actions.
