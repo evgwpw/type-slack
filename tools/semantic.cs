@@ -178,8 +178,7 @@ sealed class StateAnalysis(CSharpCompilation compilation)
                 g[slot] = asg.Kind() switch
                 {
                     SyntaxKind.SimpleAssignmentExpression => Values(slot, asg.Right, model),
-                    SyntaxKind.CoalesceAssignmentExpression when slot.Domain[0] == "null" =>
-                        Values(slot, asg.Right, model) is var cv && cv.Contains(0) ? All(slot) : cv,
+                    SyntaxKind.CoalesceAssignmentExpression when slot.Domain[0] == "null" => Coalesce(Values(slot, asg.Right, model), slot),
                     _ => All(slot)
                 };
             }
@@ -241,6 +240,8 @@ sealed class StateAnalysis(CSharpCompilation compilation)
     static string Csv(string x) => "\"" + x.Replace("\"", "\"\"") + "\"";
 
     static HashSet<int> All(Slot slot) => Enumerable.Range(0, slot.Domain.Length).ToHashSet();
+    // ??= для Nullable: остаётся прежнее значение или записывается правая часть; если она может быть null — любое
+    static HashSet<int> Coalesce(HashSet<int> rhs, Slot slot) => rhs.Contains(0) ? All(slot) : rhs;
 
     static readonly HashSet<string> ExternalMethods = new()
     {
