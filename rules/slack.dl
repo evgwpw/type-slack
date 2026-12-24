@@ -1,0 +1,32 @@
+% Попарная достижимость значений флагов (люфт по парам слотов).
+% Факты выгружает tools/semantic.cs (--facts):
+%   slot(S, Type, Member, N)   — слот S типа Type, домен из N значений 0..N-1; 0 — значение по умолчанию
+%   tw(Tr, S, V)               — переход Tr (одновременные присваивания одному получателю в одном методе) может записать в S значение V
+%   valname(S, V, Text)        — текст значения V слота S
+@csv slot from "slot.csv" header.
+@csv tw from "tw.csv" header.
+@csv valname from "valname.csv" header.
+
+writes(Tr, S) :- tw(Tr, S, _).
+val(S, V) :- valname(S, V, _).
+pair(S1, S2) :- slot(S1, T, _, _), slot(S2, T, _, _), S1 < S2.
+
+% rp(S1, V1, S2, V2) — пара значений достижима (надмножество проекции достижимых состояний на пару слотов)
+rp(S1, 0, S2, 0) :- pair(S1, S2).
+rp(S1, V1, S2, V2) :- pair(S1, S2), tw(Tr, S1, V1), tw(Tr, S2, V2).
+rp(S1, V1, S2, V2) :- rp(S1, _, S2, V2), tw(Tr, S1, V1), not writes(Tr, S2).
+rp(S1, V1, S2, V2) :- rp(S1, V1, S2, _), tw(Tr, S2, V2), not writes(Tr, S1).
+
+% Недостижимые пары — кандидаты люфта
+unreach(S1, V1, S2, V2) :- pair(S1, S2), val(S1, V1), val(S2, V2), not rp(S1, V1, S2, V2).
+candidate(T, M1, X1, M2, X2) :- unreach(S1, V1, S2, V2), slot(S1, T, M1, _), slot(S2, _, M2, _), valname(S1, V1, X1), valname(S2, V2, X2).
+
+typeof(T) :- slot(_, T, _, _).
+unreach_t(T, S1, V1, S2, V2) :- unreach(S1, V1, S2, V2), slot(S1, T, _, _).
+typegap(T, N) :- typeof(T), count(unreach_t(T, _, _, _, _), N), N > 0.
+
+% Размеры для нормировки: число пар слотов и число комбинаций значений по парам в типе
+pair_t(T, S1, S2) :- pair(S1, S2), slot(S1, T, _, _).
+typepairs(T, N) :- typeof(T), count(pair_t(T, _, _), N), N > 0.
+combo_t(T, S1, V1, S2, V2) :- pair_t(T, S1, S2), val(S1, V1), val(S2, V2).
+typecombos(T, N) :- typeof(T), count(combo_t(T, _, _, _, _), N), N > 0.

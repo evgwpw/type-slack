@@ -1,0 +1,43 @@
+name: datalog
+
+# Попарный люфт флагов правилами Datalog (интерпретатор github.com/evgwpw/Datalog) по фактам из семантической модели.
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'versions (comma separated, minor or all)'
+        default: 'minor'
+  push:
+    paths: [ 'rules/**', 'tools/dlreport.cs', '.github/workflows/datalog.yml' ]
+
+jobs:
+  datalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { product: efcore, repo: 'https://github.com/dotnet/efcore' }
+          - { product: jellyfin, repo: 'https://github.com/jellyfin/jellyfin' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: evgwpw/Datalog, path: datalog-src }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Build Datalog
+        run: |
+          dotnet build datalog-src/src/Datalog.fsproj -c Release -o "$RUNNER_TEMP/datalog" -v q
+          echo "commit: $(git -C datalog-src rev-parse --short HEAD)"
+      - name: Clone product
+        run: git clone --quiet --no-checkout ${{ matrix.repo }} "$RUNNER_TEMP/src"
+      - name: Facts
+        working-directory: tools
+        run: stdbuf -oL dotnet run semantic.cs ${{ matrix.product }} "${{ inputs.versions || 'minor' }}" "$RUNNER_TEMP/semantic.csv" "$RUNNER_TEMP/src" "$RUNNER_TEMP/facts" 2>&1 | grep -v "warning CS"
+      - name: Datalog
+        working-directory: tools
+        run: stdbuf -oL dotnet run dlreport.cs "$RUNNER_TEMP/datalog/Datalog.dll" ../rules/slack.dl "$RUNNER_TEMP/facts" ${{ matrix.product }} "$GITHUB_WORKSPACE/dlslack-${{ matrix.product }}.csv" "$GITHUB_WORKSPACE/dlslack-${{ matrix.product }}.md" 2>&1 | grep -v "warning CS" | tee "$GITHUB_WORKSPACE/dlslack-${{ matrix.product }}.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'dlslack-${{ matrix.product }}', path: 'dlslack-*' }

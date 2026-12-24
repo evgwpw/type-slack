@@ -15,7 +15,8 @@
 // Достижимое множество — неподвижная точка из состояния по умолчанию. Люфт v2 = log2(Π доменов) − log2(|достижимых|).
 // Типы с доменом больше 2^20, переходом больше 2^16 вариантов или перебором больше 5 млн шагов не измеряются (capped = 1, значения NaN).
 //
-// Запуск: dotnet run semantic.cs <efcore|jellyfin> <версии|minor> <out.csv> <клон репозитория продукта>
+// Запуск: dotnet run semantic.cs <efcore|jellyfin> <версии|minor> <out.csv> <клон репозитория продукта> [каталог фактов для Datalog]
+// С каталогом фактов для каждой версии пишутся <каталог>/<версия>/slot.csv, tw.csv, valname.csv (правила — rules/slack.dl).
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
@@ -37,6 +38,7 @@ var products = new Dictionary<string, (string[] Packages, string Repo, Version M
 string productName = args[0];
 var product = products[productName];
 string versionArg = args[1], outPath = args[2], src = args[3];
+string? factsDir = args.Length > 4 ? args[4] : null;
 
 var handler = new HttpClientHandler();
 if (Environment.GetEnvironmentVariable("PROXY_URL") is { Length: > 0 } proxyUrl) handler.Proxy = new WebProxy(proxyUrl) { UseDefaultCredentials = true };
@@ -99,6 +101,7 @@ foreach (var version in versions)
     analysis.Run();
     Console.WriteLine($"{version}: анализ {sw.Elapsed.TotalSeconds:F0} с");
     var all = analysis.Results().ToList();
+    if (factsDir is not null) analysis.ExportFacts(Path.Combine(factsDir, version));
     Console.WriteLine($"{version}: неподвижные точки {sw.Elapsed.TotalSeconds:F0} с от начала анализа");
     foreach (var t in all)
         csv.WriteLine(string.Join(",", productName, version, Q(t.Type), t.Slots, F(t.DomainBits), F(t.Reachable), F(t.Slack), t.Transitions, F(analysis.ResolveRate), t.Capped ? 1 : 0));
@@ -178,6 +181,33 @@ sealed class StateAnalysis(CSharpCompilation compilation)
                     AddTransition((INamedTypeSymbol)byOwner.Key!, byOwner.ToDictionary(kv => kv.Key, kv => kv.Value));
         }
     }
+
+    // Факты для Datalog: slot(S, Type, Member, N), tw(Tr, S, V), valname(S, V, Text)
+    public void ExportFacts(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        var ids = new Dictionary<Slot, int>();
+        using var slotCsv = new StreamWriter(Path.Combine(dir, "slot.csv"), false, new UTF8Encoding(false));
+        using var valCsv = new StreamWriter(Path.Combine(dir, "valname.csv"), false, new UTF8Encoding(false));
+        using var twCsv = new StreamWriter(Path.Combine(dir, "tw.csv"), false, new UTF8Encoding(false));
+        slotCsv.WriteLine("s,type,member,n"); valCsv.WriteLine("s,v,text"); twCsv.WriteLine("tr,s,v");
+        foreach (var slot in slots.Values)
+        {
+            int id = ids[slot] = ids.Count + 1;
+            slotCsv.WriteLine($"{id},{Csv(MetadataName(slot.Owner))},{Csv(slot.Member.Name)},{slot.Domain.Length}");
+            for (int v = 0; v < slot.Domain.Length; v++) valCsv.WriteLine($"{id},{v},{Csv("v_" + slot.Domain[v])}");
+        }
+        int tr = 0;
+        foreach (var list in transitions.Values)
+            foreach (var t in list)
+            {
+                tr++;
+                foreach (var (slot, vals) in t)
+                    foreach (var v in vals) twCsv.WriteLine($"{tr},{ids[slot]},{v}");
+            }
+    }
+
+    static string Csv(string x) => "\"" + x.Replace("\"", "\"\"") + "\"";
 
     void AddTransition(INamedTypeSymbol type, Dictionary<Slot, HashSet<int>> t)
     {
