@@ -1,0 +1,34 @@
+name: semantic
+
+# Разведочный люфт v2: достижимые состояния флагов по семантической модели Roslyn (без сборки проектов).
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'versions (comma separated, minor or all)'
+        default: 'minor'
+  push:
+    paths: [ 'tools/semantic.cs', '.github/workflows/semantic.yml' ]
+
+jobs:
+  semantic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { product: efcore, repo: 'https://github.com/dotnet/efcore' }
+          - { product: jellyfin, repo: 'https://github.com/jellyfin/jellyfin' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Clone product
+        run: git clone --quiet --no-checkout ${{ matrix.repo }} "$RUNNER_TEMP/src"
+      - name: Reachable flag states
+        working-directory: tools
+        run: dotnet run semantic.cs ${{ matrix.product }} "${{ inputs.versions || 'minor' }}" "$GITHUB_WORKSPACE/semantic-${{ matrix.product }}.csv" "$RUNNER_TEMP/src" 2>&1 | tee "$GITHUB_WORKSPACE/semantic-${{ matrix.product }}.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'semantic-${{ matrix.product }}', path: 'semantic-*' }
