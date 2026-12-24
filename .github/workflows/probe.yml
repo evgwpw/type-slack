@@ -1,0 +1,25 @@
+name: probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [ 'tools/**', '.github/workflows/probe.yml' ]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: EF Core
+        working-directory: tools
+        run: dotnet run probe.cs Microsoft.EntityFrameworkCore 3.1.32 6.0.36 9.0.0 | tee ../probe-efcore.txt
+      - name: Jellyfin
+        working-directory: tools
+        run: dotnet run probe.cs Jellyfin.Data 10.8.13 10.10.3 | tee ../probe-jellyfin.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-output
+          path: probe-*.txt
