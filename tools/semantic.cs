@@ -13,6 +13,7 @@
 // игнорируются — оценка сверху). Значение: константа (GetConstantValue), «не null» для выражения неnullable-типа,
 // присвоенного Nullable, иначе — любое значение домена. Публичный сеттер автосвойства публичного типа — переход «любое значение».
 // Достижимое множество — неподвижная точка из состояния по умолчанию. Люфт v2 = log2(Π доменов) − log2(|достижимых|).
+// Типы с доменом больше 2^20 или переходом больше 2^16 вариантов не перебираются (capped = 1, значения NaN).
 //
 // Запуск: dotnet run semantic.cs <efcore|jellyfin> <версии|minor> <out.csv> <клон репозитория продукта>
 using System.Collections.Immutable;
@@ -90,12 +91,15 @@ foreach (var version in versions)
     var compilation = CSharpCompilation.Create("product", trees, refs,
         new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true));
 
+    Console.WriteLine($"{version}: tfm={tfm}, файлов {trees.Count}, ссылок {refs.Count}; анализ…");
+    var sw = Stopwatch.StartNew();
     var analysis = new StateAnalysis(compilation);
     analysis.Run();
+    Console.WriteLine($"{version}: анализ {sw.Elapsed.TotalSeconds:F0} с");
     foreach (var t in analysis.Results())
         csv.WriteLine(string.Join(",", productName, version, Q(t.Type), t.Slots, F(t.DomainBits), F(t.Reachable), F(t.Slack), t.Transitions, F(analysis.ResolveRate), t.Capped ? 1 : 0));
-    var res = analysis.Results().ToList();
-    Console.WriteLine($"{version} tfm={tfm} файлов={trees.Count} ссылок={refs.Count} разрешено={analysis.ResolveRate:P1} типов со слотами={res.Count} " +
+    var res = analysis.Results().Where(r => !r.Capped).ToList();
+    Console.WriteLine($"{version}: разрешено {analysis.ResolveRate:P1}, типов со слотами {analysis.Results().Count()} (не измерено из-за размера {analysis.Results().Count(r => r.Capped)}) " +
         $"с люфтом v2={res.Count(r => r.Slack > 0.01)} топ: {string.Join("; ", res.OrderByDescending(r => r.Slack).Take(4).Select(r => $"{r.Type.Split('.').Last()} {r.Slack:F1}"))}");
     csv.Flush();
 }
@@ -186,6 +190,13 @@ sealed class StateAnalysis(CSharpCompilation compilation)
             var ts = transitions.GetValueOrDefault(type) ?? new();
             // Неподвижная точка из состояния по умолчанию (индекс 0 — значение по умолчанию: false, 0 или первая константа, null)
             const int Cap = 200_000;
+            const double MaxDomainBits = 20, MaxTransitionBits = 16;
+            bool tooBig = domainBits > MaxDomainBits || ts.Any(t => t.Values.Sum(v => Math.Log2(Math.Max(1, v.Count))) > MaxTransitionBits);
+            if (tooBig)
+            {
+                yield return new Result(MetadataName(type), ss.Count, domainBits, double.NaN, double.NaN, ts.Count, true);
+                continue;
+            }
             var index = ss.Select((s, i) => (s, i)).ToDictionary(x => x.s, x => x.i);
             var start = new int[ss.Count];
             var reached = new HashSet<string> { Key(start) };
@@ -211,8 +222,9 @@ sealed class StateAnalysis(CSharpCompilation compilation)
                     if (capped) break;
                 }
             }
-            double reachable = capped ? Math.Pow(2, domainBits) : reached.Count;
-            yield return new Result(MetadataName(type), ss.Count, domainBits, reachable, Math.Max(0, domainBits - Math.Log2(reachable)), ts.Count, capped);
+            yield return capped
+                ? new Result(MetadataName(type), ss.Count, domainBits, double.NaN, double.NaN, ts.Count, true)
+                : new Result(MetadataName(type), ss.Count, domainBits, reached.Count, Math.Max(0, domainBits - Math.Log2(reached.Count)), ts.Count, false);
         }
     }
 
