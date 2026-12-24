@@ -6,6 +6,7 @@
 @csv slot from "slot.csv" header.
 @csv tw from "tw.csv" header.
 @csv valname from "valname.csv" header.
+@csv external from "external.csv" header.   % типы, заполняемые извне видимого кода (десериализация, EF, рефлексия)
 
 writes(Tr, S) :- tw(Tr, S, _).
 val(S, V) :- valname(S, V, _).
@@ -16,6 +17,8 @@ rp(S1, 0, S2, 0) :- pair(S1, S2).
 rp(S1, V1, S2, V2) :- pair(S1, S2), tw(Tr, S1, V1), tw(Tr, S2, V2).
 rp(S1, V1, S2, V2) :- rp(S1, _, S2, V2), tw(Tr, S1, V1), not writes(Tr, S2).
 rp(S1, V1, S2, V2) :- rp(S1, V1, S2, _), tw(Tr, S2, V2), not writes(Tr, S1).
+% Внешняя запись: для таких типов достижима любая пара значений
+rp(S1, V1, S2, V2) :- pair(S1, S2), slot(S1, T, _, _), external(T), val(S1, V1), val(S2, V2).
 
 % Недостижимые пары — кандидаты люфта
 unreach(S1, V1, S2, V2) :- pair(S1, S2), val(S1, V1), val(S2, V2), not rp(S1, V1, S2, V2).

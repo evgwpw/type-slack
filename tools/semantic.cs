@@ -12,6 +12,8 @@
 // Переход — все присваивания слотам одного получателя в одном методе (считаются одновременными; охранные условия
 // игнорируются — оценка сверху). Значение: константа (GetConstantValue), «не null» для выражения неnullable-типа,
 // присвоенного Nullable, иначе — любое значение домена. Публичный сеттер автосвойства публичного типа — переход «любое значение».
+// Также учитываются ??= и составные присваивания, передача по ref/out; типы, заполняемые извне (десериализация,
+// конфигурация, материализация EF, атрибуты сериализации), считаются «любое значение достижимо» (факт external).
 // Достижимое множество — неподвижная точка из состояния по умолчанию. Люфт v2 = log2(Π доменов) − log2(|достижимых|).
 // Типы с доменом больше 2^20, переходом больше 2^16 вариантов или перебором больше 5 млн шагов не измеряются (capped = 1, значения NaN).
 //
@@ -157,7 +159,6 @@ sealed class StateAnalysis(CSharpCompilation compilation)
             var groups = new Dictionary<(SyntaxNode Owner, string Receiver), Dictionary<Slot, HashSet<int>>>();
             foreach (var asg in tree.GetRoot().DescendantNodes().OfType<AssignmentExpressionSyntax>())
             {
-                if (!asg.IsKind(SyntaxKind.SimpleAssignmentExpression)) continue;
                 assignments++;
                 var target = model.GetSymbolInfo(asg.Left).Symbol;
                 if (target is null) continue;
@@ -174,7 +175,32 @@ sealed class StateAnalysis(CSharpCompilation compilation)
                 };
                 var key = (owner, receiver);
                 if (!groups.TryGetValue(key, out var g)) groups[key] = g = new();
-                g[slot] = Values(slot, asg.Right, model);
+                g[slot] = asg.Kind() switch
+                {
+                    SyntaxKind.SimpleAssignmentExpression => Values(slot, asg.Right, model),
+                    SyntaxKind.CoalesceAssignmentExpression when slot.Domain[0] == "null" =>
+                        Values(slot, asg.Right, model) is var cv && cv.Contains(0) ? All(slot) : cv,
+                    _ => All(slot)
+                };
+            }
+            // Передача слота по ref/out (в т.ч. Interlocked.*, TryParse(out …)) — любое значение
+            foreach (var arg in tree.GetRoot().DescendantNodes().OfType<ArgumentSyntax>())
+            {
+                if (!arg.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) && !arg.RefKindKeyword.IsKind(SyntaxKind.OutKeyword)) continue;
+                if (model.GetSymbolInfo(arg.Expression).Symbol is { } rs && slots.TryGetValue(rs.OriginalDefinition, out var rslot))
+                    AddTransition(rslot.Owner, new() { [rslot] = All(rslot) });
+            }
+            // Внешняя запись: десериализация, конфигурация, материализация EF
+            foreach (var node in tree.GetRoot().DescendantNodes())
+            {
+                if (node is InvocationExpressionSyntax inv && model.GetSymbolInfo(inv).Symbol is IMethodSymbol ms && ms.IsGenericMethod
+                    && ExternalMethods.Contains(ms.Name))
+                    foreach (var ta in ms.TypeArguments) MarkExternal(ta);
+                else if (node is PropertyDeclarationSyntax pd && model.GetDeclaredSymbol(pd) is IPropertySymbol ps
+                    && ps.Type is INamedTypeSymbol { Name: "DbSet", TypeArguments.Length: 1 } dbset)
+                    MarkExternal(dbset.TypeArguments[0]);
+                else if (node is TypeDeclarationSyntax td && model.GetDeclaredSymbol(td) is INamedTypeSymbol nt && IsSerializable(nt))
+                    MarkExternal(nt);
             }
             foreach (var g in groups.Values)
                 foreach (var byOwner in g.GroupBy(kv => kv.Key.Owner, SymbolEqualityComparer.Default))
@@ -191,6 +217,11 @@ sealed class StateAnalysis(CSharpCompilation compilation)
         using var valCsv = new StreamWriter(Path.Combine(dir, "valname.csv"), false, new UTF8Encoding(false));
         using var twCsv = new StreamWriter(Path.Combine(dir, "tw.csv"), false, new UTF8Encoding(false));
         slotCsv.WriteLine("s,type,member,n"); valCsv.WriteLine("s,v,text"); twCsv.WriteLine("tr,s,v");
+        using (var extCsv = new StreamWriter(Path.Combine(dir, "external.csv"), false, new UTF8Encoding(false)))
+        {
+            extCsv.WriteLine("type");
+            foreach (var t in External) extCsv.WriteLine(Csv(MetadataName(t)));
+        }
         foreach (var slot in slots.Values)
         {
             int id = ids[slot] = ids.Count + 1;
@@ -209,6 +240,31 @@ sealed class StateAnalysis(CSharpCompilation compilation)
 
     static string Csv(string x) => "\"" + x.Replace("\"", "\"\"") + "\"";
 
+    static HashSet<int> All(Slot slot) => Enumerable.Range(0, slot.Domain.Length).ToHashSet();
+
+    static readonly HashSet<string> ExternalMethods = new()
+    {
+        "Deserialize", "DeserializeAsync", "DeserializeObject", "ReadFromJsonAsync", "GetFromJsonAsync", "Get", "GetValue", "Bind",
+        "Entity", "Set", "FromSqlRaw", "SqlQuery", "Query", "QueryAsync", "QueryFirstOrDefault", "QueryFirstOrDefaultAsync"
+    };
+
+    // Типы, чьи поля пишутся извне видимого кода (рефлексией): помечены атрибутами сериализации
+    static bool IsSerializable(INamedTypeSymbol t) =>
+        t.GetAttributes().Any(a => a.AttributeClass?.Name is "DataContractAttribute" or "SerializableAttribute" or "XmlRootAttribute" or "XmlTypeAttribute")
+        || t.GetMembers().Any(m => m.GetAttributes().Any(a => a.AttributeClass?.Name is { } n
+            && (n.StartsWith("Json") || n.StartsWith("Xml") || n is "DataMemberAttribute" or "ColumnAttribute" or "KeyAttribute")));
+
+    public readonly HashSet<INamedTypeSymbol> External = new(SymbolEqualityComparer.Default);
+
+    void MarkExternal(ITypeSymbol t)
+    {
+        if (t is IArrayTypeSymbol arr) { MarkExternal(arr.ElementType); return; }
+        if (t is not INamedTypeSymbol nt) return;
+        if (nt.IsGenericType && nt.TypeArguments.Length == 1 && nt.Name is "List" or "IList" or "IEnumerable" or "IReadOnlyList" or "ICollection" or "IReadOnlyCollection" or "Task" or "ValueTask")
+        { MarkExternal(nt.TypeArguments[0]); return; }
+        External.Add(nt.OriginalDefinition);
+    }
+
     void AddTransition(INamedTypeSymbol type, Dictionary<Slot, HashSet<int>> t)
     {
         if (!transitions.TryGetValue(type, out var l)) transitions[type] = l = new();
@@ -222,6 +278,7 @@ sealed class StateAnalysis(CSharpCompilation compilation)
             var ss = slots.Values.Where(s => SymbolEqualityComparer.Default.Equals(s.Owner, type)).ToList();
             double domainBits = ss.Sum(s => Math.Log2(s.Domain.Length));
             var ts = transitions.GetValueOrDefault(type) ?? new();
+            if (External.Contains(type)) ts = ts.Concat(ss.Select(sl => new Dictionary<Slot, HashSet<int>> { [sl] = All(sl) })).ToList();
             // Неподвижная точка из состояния по умолчанию (индекс 0 — значение по умолчанию: false, 0 или первая константа, null)
             const int Cap = 200_000;
             const double MaxDomainBits = 20, MaxTransitionBits = 16;

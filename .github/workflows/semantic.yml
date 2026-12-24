@@ -8,7 +8,7 @@ on:
         description: 'versions (comma separated, minor or all)'
         default: 'minor'
   push:
-    paths: [ 'tools/semantic.cs', '.github/workflows/semantic.yml' ]
+    paths: [ '.github/workflows/semantic.yml' ]
 
 jobs:
   semantic:
