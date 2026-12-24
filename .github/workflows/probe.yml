@@ -3,7 +3,7 @@ name: probe
 on:
   workflow_dispatch:
   push:
-    paths: [ 'tools/**', '.github/workflows/probe.yml' ]
+    paths: [ 'tools/probe.cs', '.github/workflows/probe.yml' ]
 
 jobs:
   probe:
