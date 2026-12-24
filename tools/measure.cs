@@ -207,7 +207,7 @@ static List<Row> Analyze(List<Asm> assemblies, string? sourceRoot)
             var md = a.Md.GetMethodDefinition(mh);
             if (md.RelativeVirtualAddress == 0) continue;
             var writes = new Dictionary<FieldInfo, string>();
-            var il = IL.Decode(a.Pe.GetMethodBody(md.RelativeVirtualAddress).GetILBytes());
+            var il = IL.Decode(a.Pe.GetMethodBody(md.RelativeVirtualAddress).GetILBytes()!);
             for (int i = 0; i < il.Count; i++)
             {
                 var ins = il[i];
