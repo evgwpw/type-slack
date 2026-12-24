@@ -13,7 +13,7 @@
 // игнорируются — оценка сверху). Значение: константа (GetConstantValue), «не null» для выражения неnullable-типа,
 // присвоенного Nullable, иначе — любое значение домена. Публичный сеттер автосвойства публичного типа — переход «любое значение».
 // Достижимое множество — неподвижная точка из состояния по умолчанию. Люфт v2 = log2(Π доменов) − log2(|достижимых|).
-// Типы с доменом больше 2^20 или переходом больше 2^16 вариантов не перебираются (capped = 1, значения NaN).
+// Типы с доменом больше 2^20, переходом больше 2^16 вариантов или перебором больше 5 млн шагов не измеряются (capped = 1, значения NaN).
 //
 // Запуск: dotnet run semantic.cs <efcore|jellyfin> <версии|minor> <out.csv> <клон репозитория продукта>
 using System.Collections.Immutable;
@@ -56,6 +56,7 @@ foreach (var version in versions)
     var tag = new[] { "v" + version, version, "rel/" + version }.FirstOrDefault(tags.ContainsKey);
     if (tag is null || Git.Run(src, "checkout", "-q", "-f", tags[tag]) != 0) { Console.WriteLine($"{version}: нет тега или checkout не удался"); continue; }
 
+    var phase = Stopwatch.StartNew();
     // Ссылки: платформа + зависимости пакетов продукта
     var refs = new List<MetadataReference>();
     string? tfm = null;
@@ -81,6 +82,7 @@ foreach (var version in versions)
         if (depth < 4) foreach (var d in pkg.Dependencies) queue.Enqueue((d.Id, d.Version, depth + 1));
     }
     refs.AddRange(await nuget.Platform(tfm));
+    Console.WriteLine($"{version}: ссылки {phase.Elapsed.TotalSeconds:F0} с, пакетов {seen.Count}");
     var symbols = Tfm.Symbols(tfm);
 
     // Исходники
@@ -96,10 +98,12 @@ foreach (var version in versions)
     var analysis = new StateAnalysis(compilation);
     analysis.Run();
     Console.WriteLine($"{version}: анализ {sw.Elapsed.TotalSeconds:F0} с");
-    foreach (var t in analysis.Results())
+    var all = analysis.Results().ToList();
+    Console.WriteLine($"{version}: неподвижные точки {sw.Elapsed.TotalSeconds:F0} с от начала анализа");
+    foreach (var t in all)
         csv.WriteLine(string.Join(",", productName, version, Q(t.Type), t.Slots, F(t.DomainBits), F(t.Reachable), F(t.Slack), t.Transitions, F(analysis.ResolveRate), t.Capped ? 1 : 0));
-    var res = analysis.Results().Where(r => !r.Capped).ToList();
-    Console.WriteLine($"{version}: разрешено {analysis.ResolveRate:P1}, типов со слотами {analysis.Results().Count()} (не измерено из-за размера {analysis.Results().Count(r => r.Capped)}) " +
+    var res = all.Where(r => !r.Capped).ToList();
+    Console.WriteLine($"{version}: разрешено {analysis.ResolveRate:P1}, типов со слотами {all.Count} (не измерено из-за размера {all.Count(r => r.Capped)}) " +
         $"с люфтом v2={res.Count(r => r.Slack > 0.01)} топ: {string.Join("; ", res.OrderByDescending(r => r.Slack).Take(4).Select(r => $"{r.Type.Split('.').Last()} {r.Slack:F1}"))}");
     csv.Flush();
 }
@@ -202,6 +206,8 @@ sealed class StateAnalysis(CSharpCompilation compilation)
             var reached = new HashSet<string> { Key(start) };
             var frontier = new Queue<int[]>(); frontier.Enqueue(start);
             bool capped = false;
+            long work = 0;
+            const long MaxWork = 5_000_000;
             while (frontier.Count > 0 && !capped)
             {
                 var state = frontier.Dequeue();
@@ -214,11 +220,14 @@ sealed class StateAnalysis(CSharpCompilation compilation)
                         next = next.SelectMany(st => vals.Select(v => { var c = (int[])st.Clone(); c[i] = v; return c; }));
                     }
                     foreach (var n in next)
+                    {
+                        if (++work > MaxWork) { capped = true; break; }
                         if (reached.Add(Key(n)))
                         {
                             frontier.Enqueue(n);
                             if (reached.Count > Cap) { capped = true; break; }
                         }
+                    }
                     if (capped) break;
                 }
             }
