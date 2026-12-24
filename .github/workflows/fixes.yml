@@ -1,0 +1,32 @@
+name: fixes
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [ 'tools/fixes.cs', '.github/workflows/fixes.yml' ]
+
+jobs:
+  fixes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [ dotnet/efcore, jellyfin/jellyfin ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Collect merged PRs
+        working-directory: tools
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name=$(basename "${{ matrix.repo }}")
+          dotnet run fixes.cs "${{ matrix.repo }}" "$GITHUB_WORKSPACE/fixes-$name.csv" 2>&1 | tee "$GITHUB_WORKSPACE/fixes-$name.log"
+          mv fixes-sample-$name.md "$GITHUB_WORKSPACE/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixes-${{ strategy.job-index }}
+          path: fixes-*
