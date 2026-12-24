@@ -1,0 +1,72 @@
+name: pipeline
+
+# Полный прогон: PR и исправления, замеры типов по минорным релизам, объединение в таблицу наблюдений.
+on:
+  workflow_dispatch:
+  push:
+    paths: [ 'tools/join.cs', '.github/workflows/pipeline.yml' ]
+
+jobs:
+  fixes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { product: efcore, repo: dotnet/efcore }
+          - { product: jellyfin, repo: jellyfin/jellyfin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Collect PRs
+        working-directory: tools
+        env: { GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}' }
+        run: |
+          dotnet run fixes.cs "${{ matrix.repo }}" "$GITHUB_WORKSPACE/fixes-${{ matrix.product }}.csv" 2>&1 | tee "$GITHUB_WORKSPACE/fixes-${{ matrix.product }}.log"
+          mv fixes-sample-*.md "$GITHUB_WORKSPACE/fixes-sample-${{ matrix.product }}.md"
+      - uses: actions/upload-artifact@v4
+        with: { name: 'fixes-${{ matrix.product }}', path: 'fixes-*' }
+
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { product: efcore, repo: 'https://github.com/dotnet/efcore' }
+          - { product: jellyfin, repo: 'https://github.com/jellyfin/jellyfin' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Clone product
+        run: git clone --quiet --no-checkout ${{ matrix.repo }} "$RUNNER_TEMP/src"
+      - name: Measure minor releases
+        working-directory: tools
+        run: dotnet run measure.cs ${{ matrix.product }} minor "$GITHUB_WORKSPACE/measure-${{ matrix.product }}.csv" "$RUNNER_TEMP/src" 2>&1 | tee "$GITHUB_WORKSPACE/measure-${{ matrix.product }}.log"
+      - uses: actions/upload-artifact@v4
+        with: { name: 'measure-${{ matrix.product }}', path: 'measure-*' }
+
+  join:
+    needs: [ fixes, measure ]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [ efcore, jellyfin ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - uses: actions/download-artifact@v4
+        with: { name: 'fixes-${{ matrix.product }}', path: data }
+      - uses: actions/download-artifact@v4
+        with: { name: 'measure-${{ matrix.product }}', path: data }
+      - name: Join
+        working-directory: tools
+        run: dotnet run join.cs "../data/measure-${{ matrix.product }}.csv" "../data/fixes-${{ matrix.product }}.csv" "$GITHUB_WORKSPACE/obs-${{ matrix.product }}.csv" 2>&1 | tee "$GITHUB_WORKSPACE/obs-${{ matrix.product }}.log"
+      - uses: actions/upload-artifact@v4
+        with: { name: 'obs-${{ matrix.product }}', path: 'obs-*' }

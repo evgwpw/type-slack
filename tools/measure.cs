@@ -16,7 +16,8 @@
 //                  неконстантное значение поля в наборе считается как все его значения (оценка сверху);
 //   size: fields, methods, il_bytes — поправки на размер.
 //
-// Запуск: dotnet run measure.cs <efcore|jellyfin> [версии через запятую | all] [out.csv] [клон репозитория продукта]
+// Запуск: dotnet run measure.cs <efcore|jellyfin> [версии через запятую | all | minor (только x.y.0)] [out.csv] [клон репозитория продукта]
+// Колонки commit_date и files (файлы объявления типа на коммите релиза) заполняются, если передан клон.
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
@@ -52,12 +53,12 @@ using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(5) };
 
 // Версии
 List<string> versions;
-if (versionArg != "all") versions = versionArg.Split(',').ToList();
+if (versionArg is not ("all" or "minor")) versions = versionArg.Split(',').ToList();
 else
 {
     var index = JsonDocument.Parse(await http.GetStringAsync($"https://api.nuget.org/v3-flatcontainer/{product.Packages[0].Split('=')[0].ToLowerInvariant()}/index.json"));
     versions = index.RootElement.GetProperty("versions").EnumerateArray().Select(v => v.GetString()!)
-        .Where(v => !v.Contains('-') && Version.TryParse(v, out var pv) && pv >= product.Min).ToList();
+        .Where(v => !v.Contains('-') && Version.TryParse(v, out var pv) && pv >= product.Min && (versionArg == "all" || pv.Build == 0)).ToList();
 }
 Console.WriteLine($"{productName}: версий {versions.Count}");
 
@@ -66,7 +67,7 @@ var tags = LsRemoteTags(product.Repo, proxyUrl);
 Console.WriteLine($"тегов в {product.Repo}: {tags.Count}");
 
 using var csv = new StreamWriter(outPath, false, new UTF8Encoding(false));
-csv.WriteLine("product,version,tag,commit,assembly,type,namespace,fields,methods,il_bytes,finite_fields,shape_bits,optional,groups,slack_bits");
+csv.WriteLine("product,version,tag,commit,commit_date,assembly,type,namespace,files,fields,methods,il_bytes,finite_fields,shape_bits,optional,groups,slack_bits");
 
 foreach (var version in versions)
 {
@@ -83,8 +84,11 @@ foreach (var version in versions)
     if (sourceRoot is not null && commit.Length > 0)
         haveSource = Git(sourceRoot, "checkout", "-q", "-f", commit) == 0;
     var rows = Analyze(assemblies, haveSource ? sourceRoot : null);
+    var declared = haveSource ? SourceSites.Declarations(sourceRoot!) : new Dictionary<string, SortedSet<string>>();
+    string commitDate = haveSource ? GitOut(sourceRoot!, "log", "-1", "--format=%cI", commit).Trim() : "";
     foreach (var r in rows)
-        csv.WriteLine(string.Join(",", productName, version, tag ?? "", commit, r.Assembly, Q(r.Type), Q(r.Namespace),
+        csv.WriteLine(string.Join(",", productName, version, tag ?? "", commit, commitDate, r.Assembly, Q(r.Type), Q(r.Namespace),
+            Q(declared.TryGetValue(r.Type, out var fs) ? string.Join(";", fs) : ""),
             r.Fields, r.Methods, r.IlBytes, r.FiniteFields, F(r.ShapeBits), r.Optional, r.Groups, F(r.SlackBits)));
     Console.WriteLine($"  {version} src={(haveSource ? "да" : "нет")} tag={tag ?? "-"} commit={(commit.Length > 7 ? commit[..7] : "-")} типов={rows.Count} " +
         $"с люфтом={rows.Count(r => r.SlackBits > 0)} топ: {string.Join("; ", rows.OrderByDescending(r => r.SlackBits).Take(3).Select(r => $"{r.Type.Split('.').Last()} {r.SlackBits:F1}"))}");
@@ -99,6 +103,17 @@ static int Git(string dir, params string[] args)
     using var p = Process.Start(psi)!;
     p.WaitForExit();
     return p.ExitCode;
+}
+
+static string GitOut(string dir, params string[] args)
+{
+    var psi = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true };
+    psi.ArgumentList.Add("-C"); psi.ArgumentList.Add(dir);
+    foreach (var a in args) psi.ArgumentList.Add(a);
+    using var p = Process.Start(psi)!;
+    var output = p.StandardOutput.ReadToEnd();
+    p.WaitForExit();
+    return output;
 }
 
 static string F(double x) => x.ToString("F3", CultureInfo.InvariantCulture);
@@ -352,9 +367,7 @@ static class SourceSites
         var sites = new List<Dictionary<FieldInfo, string>>();
         foreach (var file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
         {
-            var rel = Path.GetRelativePath(root, file);
-            if (rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                   .Any(seg => Excluded.Contains(seg) || seg.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase))) continue;
+            if (IsTestPath(Path.GetRelativePath(root, file).Replace('\\', '/'))) continue;
             var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file));
             var groups = new Dictionary<(SyntaxNode Owner, string Receiver), (string? Hint, Dictionary<string, string> Writes)>();
             foreach (var asg in tree.GetRoot().DescendantNodes().OfType<AssignmentExpressionSyntax>())
@@ -394,6 +407,39 @@ static class SourceSites
         }
         return sites;
     }
+
+    // Полное имя типа в нотации метаданных (Ns.Outer`1+Inner) -> относительные пути файлов объявления (partial — несколько)
+    public static Dictionary<string, SortedSet<string>> Declarations(string root)
+    {
+        var result = new Dictionary<string, SortedSet<string>>();
+        foreach (var file in Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(root, file).Replace('\\', '/');
+            if (IsTestPath(rel)) continue;
+            var tree = CSharpSyntaxTree.ParseText(File.ReadAllText(file));
+            foreach (var t in tree.GetRoot().DescendantNodes().OfType<BaseTypeDeclarationSyntax>())
+            {
+                var name = MetadataName(t);
+                if (!result.TryGetValue(name, out var set)) result[name] = set = new SortedSet<string>(StringComparer.Ordinal);
+                set.Add(rel);
+            }
+        }
+        return result;
+    }
+
+    static string MetadataName(BaseTypeDeclarationSyntax t)
+    {
+        static string Simple(BaseTypeDeclarationSyntax d) =>
+            d.Identifier.Text + (d is TypeDeclarationSyntax td && td.TypeParameterList is { } tp ? "`" + tp.Parameters.Count : "");
+        var nested = t.AncestorsAndSelf().OfType<BaseTypeDeclarationSyntax>().Reverse().Select(Simple);
+        var ns = string.Join(".", t.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Reverse().Select(n => n.Name.ToString()));
+        var typeName = string.Join("+", nested);
+        return ns.Length == 0 ? typeName : ns + "." + typeName;
+    }
+
+    public static bool IsTestPath(string rel) =>
+        rel.Split('/', '\\').Any(seg => Excluded.Contains(seg) || seg.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase)
+                                       || seg.EndsWith(".FunctionalTests", StringComparison.OrdinalIgnoreCase));
 
     static TypeInfo? Resolve(string? hint, IEnumerable<string> members, Dictionary<string, List<TypeInfo>> byShort, Dictionary<string, List<TypeInfo>> byMember)
     {
