@@ -2,6 +2,10 @@ name: fixes
 
 on:
   workflow_dispatch:
+    inputs:
+      repos:
+        description: 'JSON array of owner/repo'
+        default: '["dotnet/efcore","jellyfin/jellyfin"]'
   push:
     paths: [ 'tools/fixes.cs', '.github/workflows/fixes.yml' ]
 
@@ -12,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repo: [ dotnet/efcore, jellyfin/jellyfin ]
+        repo: ${{ fromJSON(inputs.repos || '["dotnet/efcore","jellyfin/jellyfin"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
